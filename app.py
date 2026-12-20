@@ -1,6 +1,7 @@
 import streamlit as st
 import pandas as pd
-import requests
+import joblib
+from pathlib import Path
 import plotly.express as px
 
 # ---------------------------------------------------------
@@ -57,44 +58,113 @@ if "single_student_data" not in st.session_state:
 
 
 # ---------------------------------------------------------
-# API HELPERS
+# LOAD TRAINED MODELS AND RUN PREDICTIONS LOCALLY
 # ---------------------------------------------------------
-def clean_api_url(url):
-    return url.strip().rstrip("/")
+@st.cache_resource
+def load_models():
+    base_dir = Path(__file__).resolve().parent
+    regression_path = base_dir / "final_regression_model.pkl"
+    classification_path = base_dir / "final_classification_model.pkl"
+
+    if not regression_path.exists() or not classification_path.exists():
+        raise FileNotFoundError(
+            "Model files are missing. Add final_regression_model.pkl and "
+            "final_classification_model.pkl beside app.py in your GitHub repository."
+        )
+
+    regression = joblib.load(regression_path)
+    classification = joblib.load(classification_path)
+    return regression, classification
 
 
-def check_api(api_url):
-    try:
-        response = requests.get(f"{api_url}/health", timeout=15)
-        response.raise_for_status()
-        return response.json()
-    except requests.RequestException as exc:
-        return {"error": str(exc)}
+def generate_prediction(student_data, regression_model, classification_model):
+    student_df = pd.DataFrame([student_data], columns=FEATURE_COLUMNS)
+
+    predicted_marks = float(regression_model.predict(student_df)[0])
+    predicted_result = str(classification_model.predict(student_df)[0])
+    probabilities = classification_model.predict_proba(student_df)[0]
+    class_names = [str(label).strip().lower() for label in classification_model.classes_]
+
+    if "fail" not in class_names:
+        raise ValueError("The classification model does not contain a 'Fail' class.")
+
+    fail_probability = float(probabilities[class_names.index("fail")])
+
+    if fail_probability >= 0.70:
+        risk_level = "High Risk"
+    elif fail_probability >= 0.30:
+        risk_level = "Medium Risk"
+    else:
+        risk_level = "Low Risk"
+
+    recommendations = []
+    if float(student_data["attendance_percentage"]) < 75:
+        recommendations.append("Improve class attendance.")
+    if float(student_data["study_hours_per_day"]) < 2:
+        recommendations.append("Increase daily study hours.")
+    if float(student_data["assignment_marks"]) < 60:
+        recommendations.append("Focus on assignment preparation.")
+    if float(student_data["quiz_average_marks"]) < 60:
+        recommendations.append("Practice quizzes regularly.")
+    if float(student_data["midterm_marks"]) < 60:
+        recommendations.append("Revise midterm topics.")
+    if not recommendations:
+        recommendations.append("Maintain your current study routine.")
+
+    return {
+        "predicted_marks": round(predicted_marks, 2),
+        "predicted_result": predicted_result,
+        "fail_probability": round(fail_probability * 100, 2),
+        "risk_level": risk_level,
+        "recommendations": recommendations,
+    }
 
 
-def predict_student(api_url, data):
-    response = requests.post(
-        f"{api_url}/predict",
-        json=data,
-        timeout=60
-    )
-    response.raise_for_status()
-    return response.json()
+def predict_batch(records, regression_model, classification_model):
+    if not records:
+        return []
+    batch_df = pd.DataFrame(records, columns=FEATURE_COLUMNS)
+    predicted_marks = regression_model.predict(batch_df)
+    predicted_results = classification_model.predict(batch_df)
+    probabilities = classification_model.predict_proba(batch_df)
+    class_names = [str(label).strip().lower() for label in classification_model.classes_]
 
+    if "fail" not in class_names:
+        raise ValueError("The classification model does not contain a 'Fail' class.")
 
-def predict_batch(api_url, students):
-    response = requests.post(
-        f"{api_url}/predict/batch",
-        json=students,
-        timeout=120
-    )
-    response.raise_for_status()
-    payload = response.json()
+    fail_index = class_names.index("fail")
+    output = []
+    for i, record in enumerate(records):
+        fail_probability = float(probabilities[i][fail_index])
+        if fail_probability >= 0.70:
+            risk_level = "High Risk"
+        elif fail_probability >= 0.30:
+            risk_level = "Medium Risk"
+        else:
+            risk_level = "Low Risk"
 
-    if "results" not in payload:
-        raise ValueError("The batch API response does not contain a 'results' field.")
+        recommendations = []
+        if float(record["attendance_percentage"]) < 75:
+            recommendations.append("Improve class attendance.")
+        if float(record["study_hours_per_day"]) < 2:
+            recommendations.append("Increase daily study hours.")
+        if float(record["assignment_marks"]) < 60:
+            recommendations.append("Focus on assignment preparation.")
+        if float(record["quiz_average_marks"]) < 60:
+            recommendations.append("Practice quizzes regularly.")
+        if float(record["midterm_marks"]) < 60:
+            recommendations.append("Revise midterm topics.")
+        if not recommendations:
+            recommendations.append("Maintain your current study routine.")
 
-    return payload["results"]
+        output.append({
+            "predicted_marks": round(float(predicted_marks[i]), 2),
+            "predicted_result": str(predicted_results[i]),
+            "fail_probability": round(fail_probability * 100, 2),
+            "risk_level": risk_level,
+            "recommendations": recommendations,
+        })
+    return output
 
 
 def validate_student_data(df):
@@ -141,13 +211,6 @@ def make_download_csv(df):
 st.sidebar.title("🎓 Student Performance")
 st.sidebar.caption("Academic Performance Prediction & Recommendation System")
 
-default_api_url = (
-    "https://fellowship-competent-weights-texas.trycloudflare.com"
-)
-
-api_url = clean_api_url(
-    st.sidebar.text_input("FastAPI URL", value=default_api_url)
-)
 
 page = st.sidebar.radio(
     "Navigation",
@@ -162,18 +225,7 @@ page = st.sidebar.radio(
 )
 
 st.sidebar.divider()
-
-if st.sidebar.button("Check API Connection", use_container_width=True):
-    health = check_api(api_url)
-    if "error" in health:
-        st.sidebar.error(f"API connection failed: {health['error']}")
-    else:
-        st.sidebar.success("API connected successfully.")
-        st.sidebar.json(health)
-
-st.sidebar.caption(
-    "Keep your Google Colab runtime and Cloudflare tunnel running."
-)
+st.sidebar.caption("ML models run directly in Streamlit Cloud. No separate API or tunnel is required.")
 
 
 # ---------------------------------------------------------
@@ -263,11 +315,11 @@ if page == "Dashboard":
         st.info("Upload a CSV file to view dataset statistics.")
 
     st.divider()
-    health = check_api(api_url)
-    if "error" in health:
-        st.warning("FastAPI is not reachable right now. Check the API URL and Colab runtime.")
-    else:
-        st.success("FastAPI is connected and responding.")
+    try:
+        load_models()
+        st.success("Both trained ML models are loaded and ready.")
+    except Exception as exc:
+        st.error(f"Could not load ML models: {exc}")
 
 
 # ---------------------------------------------------------
@@ -356,14 +408,15 @@ elif page == "Predict Performance":
         }
 
         try:
-            with st.spinner("Getting prediction from the ML API..."):
-                result = predict_student(api_url, student_data)
+            with st.spinner("Running the trained ML models..."):
+                regression_model, classification_model = load_models()
+                result = generate_prediction(
+                    student_data, regression_model, classification_model
+                )
 
             st.session_state.single_prediction = result
             st.session_state.single_student_data = student_data
 
-        except requests.RequestException as exc:
-            st.error(f"Prediction API request failed: {exc}")
         except Exception as exc:
             st.error(f"Could not process prediction: {exc}")
 
@@ -387,7 +440,7 @@ elif page == "Predict Performance":
 
         c2.metric(
             "Predicted Result",
-            str(predicted_result) if predicted_result else "Not returned by API"
+            str(predicted_result) if predicted_result else "Not available"
         )
 
         c3.metric(
@@ -400,13 +453,6 @@ elif page == "Predict Performance":
             str(risk_level) if risk_level else "N/A"
         )
 
-        if not predicted_result:
-            st.warning(
-                "Your current POST /predict endpoint does not return "
-                "'predicted_result' yet. The batch endpoint has been updated, "
-                "but the single-student endpoint must also return this field."
-            )
-
         recommendations = result.get("recommendations", [])
         if recommendations:
             st.subheader("Recommendations")
@@ -416,7 +462,7 @@ elif page == "Predict Performance":
             else:
                 st.write(recommendations)
 
-        with st.expander("View submitted student data and full API response"):
+        with st.expander("View submitted student data and full prediction response"):
             st.json(st.session_state.single_student_data)
             st.json(result)
 
@@ -478,18 +524,14 @@ elif page == "Student Analysis":
                             with st.spinner(
                                 f"Predicting results for {len(records)} students..."
                             ):
-                                # Use smaller batches for more reliable requests.
-                                all_predictions = []
-                                batch_size = 100
-
-                                for start in range(0, len(records), batch_size):
-                                    batch = records[start:start + batch_size]
-                                    batch_predictions = predict_batch(api_url, batch)
-                                    all_predictions.extend(batch_predictions)
+                                regression_model, classification_model = load_models()
+                                all_predictions = predict_batch(
+                                    records, regression_model, classification_model
+                                )
 
                             if len(all_predictions) != len(input_df):
                                 raise ValueError(
-                                    "The API returned a different number of "
+                                    "The models returned a different number of "
                                     "predictions than the number of uploaded students."
                                 )
 
@@ -510,8 +552,6 @@ elif page == "Student Analysis":
                                 f"{len(final_df)} students."
                             )
 
-                        except requests.RequestException as exc:
-                            st.error(f"Batch prediction request failed: {exc}")
                         except Exception as exc:
                             st.error(f"Bulk analysis failed: {exc}")
 
@@ -568,8 +608,7 @@ elif page == "Student Analysis":
             st.plotly_chart(fig, use_container_width=True)
         else:
             st.error(
-                "The batch API response does not include predicted_result. "
-                "Confirm that the updated /predict/batch endpoint is running."
+                "The batch prediction results do not include predicted_result."
             )
 
         st.download_button(
@@ -660,7 +699,7 @@ elif page == "Recommendations":
     if result is None:
         st.info(
             "Run a prediction from the Predict Performance page to view "
-            "the recommendations returned by the API."
+            "the recommendations generated from the student's academic inputs."
         )
     else:
         recommendations = result.get("recommendations", [])
@@ -674,8 +713,7 @@ elif page == "Recommendations":
                 st.write(recommendations)
         else:
             st.info(
-                "The current single-student API response does not contain "
-                "recommendations."
+                "No recommendations are available for the latest prediction."
             )
 
     analysis_df = st.session_state.analysis_df
@@ -746,8 +784,7 @@ elif page == "About Model":
         - Predictions are estimates, not guaranteed academic outcomes.
         - The model's reliability depends on the quality and representativeness
           of its training data.
-        - Recommendations currently come from the API's existing
-          rule-based logic; they are not a separately trained recommendation model.
+        - Recommendations are generated using rule-based logic; they are not a separately trained recommendation model.
         - The uploaded CSV must use the same feature definitions and units
           used during model training.
         """
